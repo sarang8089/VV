@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>VR AimLab Grid Trainer</title>
+  <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+  <style>
+    body { margin: 0; background: #000; }
+  </style>
+
+  <script>
+    // ─── GAME STATE ────────────────────────────────────────────────────────────
+    const GAME = {
+      score: 0,
+      misses: 0,
+      hits: 0,
+      round: 1,
+      activeBalls: [],
+      spawnTimer: null,
+      gameActive: false,
+      countdown: 3,
+      totalTime: 30,
+      timeLeft: 30,
+      clockTimer: null,
+
+      // Difficulty scaling per round
+      config() {
+        const r = this.round;
+        return {
+          maxBalls:    Math.min(2 + Math.floor(r * 0.8), 9),
+          spawnDelay:  Math.max(1800 - r * 120, 500),
+          ballLife:    Math.max(3200 - r * 180, 1000),
+          ballSize:    Math.max(0.28 - r * 0.012, 0.10),
+        };
+      }
+    };
+
+    // ─── GRID POSITIONS (3×3 wall grid, slight random jitter) ─────────────────
+    const BASE_GRID = [];
+    for (let row = 0; row < 3; row++) {
+      for (let col = 0; col < 3; col++) {
+        BASE_GRID.push({
+          x: (col - 1) * 1.6,
+          y: 1.2 + (1 - row) * 1.2,
+          z: -4
+        });
+      }
+    }
+
+    function randomGridPos() {
+      const base = BASE_GRID[Math.floor(Math.random() * BASE_GRID.length)];
+      return {
+        x: base.x + (Math.random() - 0.5) * 0.5,
+        y: base.y + (Math.random() - 0.5) * 0.4,
+        z: base.z + (Math.random() - 0.5) * 0.3
+      };
+    }
+
+    // ─── HIT FLASH / RING COMPONENT ───────────────────────────────────────────
+    AFRAME.registerComponent('hit-ring', {
+      schema: { color: { default: '#00ffcc' } },
+      init() {
+        this.life = 0;
+        this.maxLife = 400;
+        this.el.setAttribute('visible', false);
+      },
+      flash(x, y, z, color) {
+        this.el.setAttribute('position', `${x} ${y} ${z}`);
+        this.el.setAttribute('color', color || '#00ffcc');
+        this.el.setAttribute('visible', true);
+        this.el.setAttribute('scale', '0.1 0.1 0.1');
+        this.life = this.maxLife;
+      },
+      tick(t, dt) {
+        if (this.life <= 0) { this.el.setAttribute('visible', false); return; }
+        this.life -= dt;
+        const p = 1 - this.life / this.maxLife;
+        const s = 0.1 + p * 2.5;
+        const op = 1 - p;
+        this.el.setAttribute('scale', `${s} ${s} ${s}`);
+        this.el.setAttribute('opacity', op);
+      }
+    });
+
+    // ─── MAIN GAME COMPONENT ──────────────────────────────────────────────────
+    AFRAME.registerComponent('aim-trainer', {
+      init() {
+        this.boundOnHit = this.onBallHit.bind(this);
+        this.rings = [];
+
+        // Pre-create hit rings
+        for (let i = 0; i < 5; i++) {
+          const ring = document.createElement('a-torus');
+          ring.setAttribute('radius', '0.3');
+          ring.setAttribute('radius-tubular', '0.03');
+          ring.setAttribute('color', '#00ffcc');
+          ring.setAttribute('opacity', '0.9');
+          ring.setAttribute('visible', false);
+          ring.setAttribute('hit-ring', '');
+          this.el.sceneEl.appendChild(ring);
+          this.rings.push(ring);
+        }
+        this._ringIdx = 0;
+
+        this.updateHUD();
+        this.startCountdown();
+      },
+
+      flashRing(x, y, z, color) {
+        const ring = this.rings[this._ringIdx % this.rings.length];
+        this._ringIdx++;
+        ring.components['hit-ring'].flash(x, y, z, color);
+      },
+
+      startCountdown() {
+        GAME.countdown = 3;
+        const cd = document.querySelector('#cdText');
+        const overlay = document.querySelector('#cdOverlay');
+        overlay.setAttribute('visible', true);
+        cd.setAttribute('value', 'GET READY\n3');
+
+        let count = 3;
+        const tick = setInterval(() => {
+          count--;
+          if (count <= 0) {
+            clearInterval(tick);
+            overlay.setAttribute('visible', false);
+            this.startGame();
+          } else {
+            cd.setAttribute('value', `GET READY\n${count}`);
+          }
+        }, 1000);
+      },
+
+      startGame() {
+        GAME.score = 0; GAME.hits = 0; GAME.misses = 0;
+        GAME.round = 1; GAME.gameActive = true;
+        GAME.timeLeft = GAME.totalTime;
+        this.updateHUD();
+        this.scheduleSpawn();
+        this.startClock();
+      },
+
+      startClock() {
+        GAME.clockTimer = setInterval(() => {
+          if (!GAME.gameActive) return;
+          GAME.timeLeft--;
+          this.updateHUD();
+
+          // Round up every 8 seconds
+          const elapsed = GAME.totalTime - GAME.timeLeft;
+          GAME.round = 1 + Math.floor(elapsed / 8);
+
+          if (GAME.timeLeft <= 0) this.endGame();
+        }, 1000);
+      },
+
+      scheduleSpawn() {
+        if (!GAME.gameActive) return;
+        const cfg = GAME.config();
+        const delay = cfg.spawnDelay + (Math.random() - 0.5) * 300;
+        GAME.spawnTimer = setTimeout(() => {
+          if (GAME.activeBalls.length < cfg.maxBalls) this.spawnBall();
+          this.scheduleSpawn();
+        }, delay);
+      },
+
+      spawnBall() {
+        const cfg = GAME.config();
+        const pos = randomGridPos();
+        const id = 'ball_' + Date.now() + '_' + Math.random().toString(36).slice(2);
+
+        // Color cycles: cyan → orange → red as life drains
+        const ball = document.createElement('a-sphere');
+        ball.setAttribute('id', id);
+        ball.setAttribute('class', 'clickable target-ball');
+        ball.setAttribute('position', `${pos.x} ${pos.y} ${pos.z}`);
+        ball.setAttribute('radius', cfg.ballSize);
+        ball.setAttribute('color', '#00eeff');
+        ball.setAttribute('emissive', '#007799');
+        ball.setAttribute('emissive-intensity', '0.4');
+        ball.setAttribute('opacity', '0');
+        ball.setAttribute('shader', 'standard');
+
+        // Outer glow ring
+        const glow = document.createElement('a-torus');
+        glow.setAttribute('radius', cfg.ballSize * 1.5);
+        glow.setAttribute('radius-tubular', cfg.ballSize * 0.08);
+        glow.setAttribute('color', '#00eeff');
+        glow.setAttribute('opacity', '0.35');
+        ball.appendChild(glow);
+
+        this.el.sceneEl.appendChild(ball);
+        GAME.activeBalls.push(id);
+
+        ball.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.onBallHit(ball, id, pos);
+        });
+
+        // Animate in
+        setTimeout(() => {
+          ball.setAttribute('opacity', '0.95');
+          ball.setAttribute('animation__scale', 'property:scale; from:0.1 0.1 0.1; to:1 1 1; dur:180; easing:easeOutBack');
+        }, 10);
+
+        // Life drain + color shift
+        const born = Date.now();
+        const lifeInterval = setInterval(() => {
+          if (!document.getElementById(id)) { clearInterval(lifeInterval); return; }
+          const age = Date.now() - born;
+          const pct = age / cfg.ballLife;
+          if (pct >= 1) {
+            clearInterval(lifeInterval);
+            this.removeBall(id, false);
+          } else {
+            // Color: cyan → orange → red
+            let color, emissive;
+            if (pct < 0.5) {
+              color = '#00eeff'; emissive = '#007799';
+            } else if (pct < 0.75) {
+              color = '#ffaa00'; emissive = '#995500';
+            } else {
+              color = '#ff2200'; emissive = '#991100';
+            }
+            if (document.getElementById(id)) {
+              ball.setAttribute('color', color);
+              ball.setAttribute('emissive', emissive);
+              const shrink = 1 - pct * 0.35;
+              ball.setAttribute('scale', `${shrink} ${shrink} ${shrink}`);
+            }
+          }
+        }, 80);
+
+        ball._lifeInterval = lifeInterval;
+      },
+
+      onBallHit(ball, id, pos) {
+        if (!GAME.gameActive || !GAME.activeBalls.includes(id)) return;
+
+        GAME.hits++;
+        GAME.score += 10 + Math.round(GAME.round * 2);
+        clearInterval(ball._lifeInterval);
+        this.updateHUD();
+        this.flashRing(pos.x, pos.y, pos.z, '#00ffcc');
+        this.showFloatingScore(pos, `+${10 + Math.round(GAME.round * 2)}`);
+        this.removeBall(id, true);
+      },
+
+      removeBall(id, wasHit) {
+        const ball = document.getElementById(id);
+        if (!ball) return;
+        if (!wasHit) {
+          GAME.misses++;
+          this.updateHUD();
+          this.flashRing(
+            parseFloat(ball.getAttribute('position').x),
+            parseFloat(ball.getAttribute('position').y),
+            parseFloat(ball.getAttribute('position').z),
+            '#ff3300'
+          );
+        }
+        // Pop-out animation
+        ball.setAttribute('animation__out', 'property:scale; to:0.01 0.01 0.01; dur:160; easing:easeInBack');
+        ball.setAttribute('animation__fade', 'property:opacity; to:0; dur:160');
+        setTimeout(() => { if (ball.parentNode) ball.parentNode.removeChild(ball); }, 200);
+        GAME.activeBalls = GAME.activeBalls.filter(i => i !== id);
+      },
+
+      showFloatingScore(pos, text) {
+        const t = document.createElement('a-text');
+        t.setAttribute('value', text);
+        t.setAttribute('position', `${pos.x} ${pos.y + 0.5} ${pos.z}`);
+        t.setAttribute('align', 'center');
+        t.setAttribute('color', '#00ffcc');
+        t.setAttribute('scale', '1.8 1.8 1.8');
+        t.setAttribute('opacity', '1');
+        t.setAttribute('animation__up', 'property:position; to:' + pos.x + ' ' + (pos.y + 1.4) + ' ' + pos.z + '; dur:700; easing:easeOutCubic');
+        t.setAttribute('animation__fade', 'property:opacity; to:0; dur:700; delay:200');
+        this.el.sceneEl.appendChild(t);
+        setTimeout(() => { if (t.parentNode) t.parentNode.removeChild(t); }, 900);
+      },
+
+      updateHUD() {
+        const cfg = GAME.config();
+        const acc = GAME.hits + GAME.misses > 0
+          ? Math.round((GAME.hits / (GAME.hits + GAME.misses)) * 100)
+          : 100;
+
+        document.querySelector('#hudScore').setAttribute('value', `${GAME.score}`);
+        document.querySelector('#hudRound').setAttribute('value', `WAVE ${GAME.round}`);
+        document.querySelector('#hudTime').setAttribute('value', `${GAME.timeLeft}s`);
+        document.querySelector('#hudAcc').setAttribute('value', `${acc}% ACC`);
+        document.querySelector('#hudHits').setAttribute('value', `HITS: ${GAME.hits}  MISSES: ${GAME.misses}`);
+
+        // Time bar scale
+        const barPct = GAME.timeLeft / GAME.totalTime;
+        document.querySelector('#timeBar').setAttribute('scale', `${barPct} 1 1`);
+        const barColor = barPct > 0.5 ? '#00ffcc' : barPct > 0.25 ? '#ffaa00' : '#ff2200';
+        document.querySelector('#timeBar').setAttribute('color', barColor);
+      },
+
+      endGame() {
+        GAME.gameActive = false;
+        clearTimeout(GAME.spawnTimer);
+        clearInterval(GAME.clockTimer);
+
+        // Remove all active balls
+        GAME.activeBalls.forEach(id => {
+          const b = document.getElementById(id);
+          if (b && b.parentNode) b.parentNode.removeChild(b);
+        });
+        GAME.activeBalls = [];
+
+        const acc = GAME.hits + GAME.misses > 0
+          ? Math.round((GAME.hits / (GAME.hits + GAME.misses)) * 100) : 0;
+
+        const grade = acc >= 90 ? 'S' : acc >= 75 ? 'A' : acc >= 60 ? 'B' : acc >= 45 ? 'C' : 'D';
+
+        document.querySelector('#endScore').setAttribute('value',
+          `SCORE: ${GAME.score}\nHITS: ${GAME.hits}   MISSES: ${GAME.misses}\nACCURACY: ${acc}%\nGRADE: ${grade}`
+        );
+        document.querySelector('#endOverlay').setAttribute('visible', true);
+      }
+    });
+
+    // ─── RESTART COMPONENT ────────────────────────────────────────────────────
+    AFRAME.registerComponent('restart-btn', {
+      init() {
+        this.el.addEventListener('click', () => {
+          document.querySelector('#endOverlay').setAttribute('visible', false);
+          const trainer = document.querySelector('#trainer');
+          trainer.components['aim-trainer'].startCountdown();
+        });
+      }
+    });
+  </script>
+</head>
+
+<body>
+<a-scene background="color: #050a12" renderer="antialias: true; colorManagement: true;">
+
+  <!-- ── ASSETS ─────────────────────────────────────────────────── -->
+  <a-assets></a-assets>
+
+  <!-- ── LIGHTING ───────────────────────────────────────────────── -->
+  <a-light type="ambient" color="#102030" intensity="1.2"></a-light>
+  <a-light type="directional" color="#80ccff" intensity="0.8" position="2 4 -2"></a-light>
+  <a-light type="point" color="#00eeff" intensity="0.6" position="0 3 -4" distance="8"></a-light>
+  <a-light type="point" color="#0044ff" intensity="0.3" position="-3 1 -5" distance="6"></a-light>
+
+  <!-- ── PLAYER RIG ──────────────────────────────────────────────── -->
+  <a-entity id="rig" position="0 0 0">
+    <a-camera position="0 1.6 0" look-controls="pointerLockEnabled: false" wasd-controls="enabled: false"></a-camera>
+    <a-entity laser-controls="hand: right" raycaster="objects: .clickable; far: 25; showLine: true"
+              line="color: #00eeff; opacity: 0.6"></a-entity>
+    <a-entity laser-controls="hand: left"  raycaster="objects: .clickable; far: 25; showLine: true"
+              line="color: #00eeff; opacity: 0.6"></a-entity>
+  </a-entity>
+
+  <!-- ── ENVIRONMENT ────────────────────────────────────────────── -->
+  <!-- Floor grid -->
+  <a-entity position="0 0 -4">
+    <a-plane width="12" height="12" rotation="-90 0 0" color="#0a1520"
+             material="wireframe: true; wireframeLinewidth: 1; color: #0a4466; opacity: 0.5"
+             position="0 0 0"></a-plane>
+  </a-entity>
+
+  <!-- Back wall (target wall) -->
+  <a-plane width="10" height="7" position="0 2.5 -5.5" color="#040d18"
+           material="color: #040d18; opacity: 0.95"></a-plane>
+
+  <!-- Neon border frame around target wall -->
+  <a-box width="10.1" height="0.06" depth="0.05" position="0 5.5 -5.4" color="#00eeff" opacity="0.7"></a-box>
+  <a-box width="10.1" height="0.06" depth="0.05" position="0 -0.5 -5.4" color="#00eeff" opacity="0.7"></a-box>
+  <a-box width="0.06" height="6.1" depth="0.05" position="-5.05 2.5 -5.4" color="#00eeff" opacity="0.7"></a-box>
+  <a-box width="0.06" height="6.1" depth="0.05" position="5.05 2.5 -5.4"  color="#00eeff" opacity="0.7"></a-box>
+
+  <!-- Grid lines on back wall -->
+  <a-entity position="0 2.5 -5.45">
+    <a-box width="10" height="0.02" depth="0.01" position="0  0.6 0" color="#0a3344" opacity="0.6"></a-box>
+    <a-box width="10" height="0.02" depth="0.01" position="0 -0.6 0" color="#0a3344" opacity="0.6"></a-box>
+    <a-box width="0.02" height="6" depth="0.01" position="-1.6 0 0" color="#0a3344" opacity="0.6"></a-box>
+    <a-box width="0.02" height="6" depth="0.01" position=" 1.6 0 0" color="#0a3344" opacity="0.6"></a-box>
+  </a-entity>
+
+  <!-- Side walls subtle -->
+  <a-plane width="8" height="7" rotation="0 90 0" position="-5.5 2.5 -1.5" color="#030a14"
+           material="color: #030a14; opacity: 0.7"></a-plane>
+  <a-plane width="8" height="7" rotation="0 -90 0" position="5.5 2.5 -1.5" color="#030a14"
+           material="color: #030a14; opacity: 0.7"></a-plane>
+
+  <!-- Ceiling -->
+  <a-plane width="12" height="8" rotation="90 0 0" position="0 5.5 -1.5" color="#020810"
+           material="color: #020810; opacity: 0.9"></a-plane>
+
+  <!-- Ambient corner glow boxes -->
+  <a-box width="0.1" height="7" depth="0.1" position="-5.5 2.5 -5.5" color="#001133" emissive="#003366" emissive-intensity="1" opacity="0.4"></a-box>
+  <a-box width="0.1" height="7" depth="0.1" position=" 5.5 2.5 -5.5" color="#001133" emissive="#003366" emissive-intensity="1" opacity="0.4"></a-box>
+
+  <!-- ── HUD PANEL ──────────────────────────────────────────────── -->
+  <a-entity position="0 0 0">
+
+    <!-- HUD background bar -->
+    <a-rounded width="5.6" height="0.75" radius="0.12" position="0 3.1 -3.5"
+               color="#040f1e" opacity="0.88"
+               material="transparent: true"></a-rounded>
+
+    <!-- Score -->
+    <a-text id="hudScore" value="0" position="-2.5 3.12 -3.45"
+            color="#00ffcc" align="left" scale="1.6 1.6 1.6"
+            font="https://cdn.aframe.io/fonts/Exo2Bold.fnt"></a-text>
+
+    <!-- Wave label -->
+    <a-text id="hudRound" value="WAVE 1" position="0 3.12 -3.45"
+            color="#ffffff" align="center" scale="0.8 0.8 0.8"
+            font="https://cdn.aframe.io/fonts/Exo2Bold.fnt"></a-text>
+
+    <!-- Timer -->
+    <a-text id="hudTime" value="30s" position="2.5 3.12 -3.45"
+            color="#00ffcc" align="right" scale="1.1 1.1 1.1"
+            font="https://cdn.aframe.io/fonts/Exo2Bold.fnt"></a-text>
+
+    <!-- Accuracy -->
+    <a-text id="hudAcc" value="100% ACC" position="0 2.72 -3.45"
+            color="#aaeeff" align="center" scale="0.65 0.65 0.65"></a-text>
+
+    <!-- Hits/Misses -->
+    <a-text id="hudHits" value="HITS: 0  MISSES: 0" position="0 2.52 -3.45"
+            color="#558899" align="center" scale="0.55 0.55 0.55"></a-text>
+
+    <!-- Time bar track -->
+    <a-box width="4" height="0.07" depth="0.02" position="0 2.35 -3.45"
+           color="#0a2233" opacity="0.9"></a-box>
+    <!-- Time bar fill (anchored left) -->
+    <a-box id="timeBar" width="4" height="0.07" depth="0.03" position="-2 2.35 -3.44"
+           color="#00ffcc" opacity="0.9"
+           material="shader: flat"
+           animation__pulse="property:emissive-intensity; from:0.3; to:1; dur:800; loop:true; dir:alternate">
+      <a-entity position="2 0 0"></a-entity>
+    </a-box>
+
+  </a-entity>
+
+  <!-- ── COUNTDOWN OVERLAY ──────────────────────────────────────── -->
+  <a-entity id="cdOverlay" visible="true" position="0 1.6 -3">
+    <a-plane width="4.5" height="2.5" color="#020c18" opacity="0.92"></a-plane>
+    <a-text id="cdText" value="GET READY\n3" align="center" color="#00ffcc"
+            scale="1.4 1.4 1.4" position="0 0 0.02"
+            font="https://cdn.aframe.io/fonts/Exo2Bold.fnt"></a-text>
+  </a-entity>
+
+  <!-- ── END SCREEN OVERLAY ─────────────────────────────────────── -->
+  <a-entity id="endOverlay" visible="false" position="0 1.8 -3">
+    <a-rounded width="4.5" height="3.5" radius="0.18" color="#020c18" opacity="0.96"></a-rounded>
+
+    <!-- Title bar -->
+    <a-box width="4.5" height="0.55" depth="0.02" position="0 1.5 0.01" color="#00eeff" opacity="0.15"></a-box>
+    <a-text value="SESSION COMPLETE" align="center" color="#00ffcc" scale="0.8 0.8 0.8"
+            position="0 1.5 0.02" font="https://cdn.aframe.io/fonts/Exo2Bold.fnt"></a-text>
+
+    <a-text id="endScore" value="" align="center" color="#ffffff" scale="0.75 0.75 0.75"
+            position="0 0.2 0.02" line-height="55"></a-text>
+
+    <!-- Restart button -->
+    <a-rounded class="clickable" restart-btn
+               width="2.6" height="0.6" radius="0.1"
+               position="0 -1.3 0.02" color="#00eeff" opacity="0.2">
+    </a-rounded>
+    <a-text class="clickable" restart-btn
+            value="► PLAY AGAIN" align="center" color="#00ffcc" scale="0.85 0.85 0.85"
+            position="0 -1.3 0.04"
+            font="https://cdn.aframe.io/fonts/Exo2Bold.fnt"></a-text>
+
+    <!-- Neon border -->
+    <a-box width="4.52" height="0.04" depth="0.01" position="0  1.75 0.03" color="#00eeff" opacity="0.7"></a-box>
+    <a-box width="4.52" height="0.04" depth="0.01" position="0 -1.75 0.03" color="#00eeff" opacity="0.7"></a-box>
+    <a-box width="0.04" height="3.52" depth="0.01" position="-2.25 0 0.03"  color="#00eeff" opacity="0.7"></a-box>
+    <a-box width="0.04" height="3.52" depth="0.01" position=" 2.25 0 0.03"  color="#00eeff" opacity="0.7"></a-box>
+  </a-entity>
+
+  <!-- ── GAME CONTROLLER ENTITY ─────────────────────────────────── -->
+  <a-entity id="trainer" aim-trainer></a-entity>
+
+</a-scene>
+</body>
+</html>
